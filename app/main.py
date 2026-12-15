@@ -417,6 +417,31 @@ def _station(request: web.Request) -> str:
 
 async def api_history(request: web.Request) -> web.Response:
     station = _station(request)
+    since_q = request.query.get("since")
+    until_q = request.query.get("until")
+    if since_q is not None or until_q is not None:
+        if since_q is None or until_q is None:
+            raise web.HTTPBadRequest(
+                text=json.dumps({"error": "since and until must both be provided"}),
+                content_type="application/json",
+            )
+        try:
+            since = int(float(since_q))
+            until = int(float(until_q))
+        except (ValueError, OverflowError):
+            raise web.HTTPBadRequest(
+                text=json.dumps({"error": "bad time range"}),
+                content_type="application/json",
+            ) from None
+        if since < 0 or until <= since or (until - since) > 366 * 86400:
+            raise web.HTTPBadRequest(
+                text=json.dumps({"error": "bad time range"}),
+                content_type="application/json",
+            )
+        data = await asyncio.to_thread(
+            request.app["store"].history, station, since=since, until=until
+        )
+        return web.json_response({"range": "custom", **data})
     rng = request.query.get("range", "24h")
     if rng not in RANGES:
         raise web.HTTPBadRequest(text=json.dumps({"error": "bad range"}),

@@ -103,16 +103,28 @@
           <span><i class="swatch band"></i>High/low</span>
           <span><i class="swatch peak"></i>Hi-Fi (peaks)</span>
         </div>
-        <div class="segmented" role="radiogroup" aria-label="History range" id="range-seg">
-          <button type="button" role="radio" data-range="1h">1h</button>
-          <button type="button" role="radio" data-range="6h">6h</button>
-          <button type="button" role="radio" data-range="24h" aria-checked="true">24h</button>
-          <button type="button" role="radio" data-range="7d">7d</button>
-          <button type="button" role="radio" data-range="30d">30d</button>
+        <div class="hist-controls">
+          <div class="zoom-controls" aria-label="Chart zoom">
+            <button type="button" class="zoom-btn" id="hist-zoom-out" aria-label="Zoom out" title="Zoom out (−)">−</button>
+            <button type="button" class="zoom-btn" id="hist-zoom-in" aria-label="Zoom in" title="Zoom in (+)">+</button>
+            <button type="button" class="zoom-reset" id="hist-zoom-reset" hidden>Reset zoom</button>
+          </div>
+          <div class="segmented" role="radiogroup" aria-label="History range" id="range-seg">
+            <button type="button" role="radio" data-range="1h">1h</button>
+            <button type="button" role="radio" data-range="6h">6h</button>
+            <button type="button" role="radio" data-range="24h" aria-checked="true">24h</button>
+            <button type="button" role="radio" data-range="7d">7d</button>
+            <button type="button" role="radio" data-range="30d">30d</button>
+          </div>
         </div>
       </div>
-      <div class="stats" id="hist-stats"></div>
-      <div class="chart-wrap tall"><canvas id="hist-chart" aria-label="Voltage and hi-fi peak history chart" role="img"></canvas>
+      <div class="hist-meta">
+        <div class="stats" id="hist-stats"></div>
+        <div class="hist-window muted small" id="hist-window">Drag or scroll to zoom · Hover to inspect</div>
+      </div>
+      <div class="chart-wrap tall interactive" id="hist-wrap">
+        <canvas id="hist-chart" tabindex="0" aria-label="Interactive voltage and hi-fi peak history chart" role="img"></canvas>
+        <div class="chart-tooltip" id="hist-tooltip" hidden></div>
         <div class="empty" id="hist-empty" hidden>No history recorded for this range yet. Data is saved while the dashboard is running.</div>
       </div>
     </article>

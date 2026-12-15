@@ -107,11 +107,25 @@ class Store:
             self._flush(station, bucket)
         self._open.clear()
 
-    def history(self, station: str, seconds: int) -> dict[str, Any]:
+    def history(
+        self,
+        station: str,
+        seconds: int | None = None,
+        *,
+        since: int | None = None,
+        until: int | None = None,
+    ) -> dict[str, Any]:
         now = int(time.time())
-        since = now - seconds
+        if since is not None and until is not None:
+            since = int(since)
+            until = int(until)
+            span = max(1, until - since)
+        else:
+            span = max(1, int(seconds or 0))
+            until = now
+            since = now - span
         b = self.bucket_seconds
-        step = max(b, -(-seconds // MAX_POINTS))
+        step = max(b, -(-span // MAX_POINTS))
         step = -(-step // b) * b  # round up to a whole number of buckets
         with self._lock:
             rows = self._db.execute(
@@ -120,19 +134,20 @@ class Store:
                        SUM(v_avg * n) / SUM(n), MIN(v_min), MAX(v_max),
                        MAX(hi_max), MIN(lo_min), SUM(peak_avg * n) / SUM(n),
                        MAX(peak_max), SUM(n)
-                FROM voltage WHERE station = ? AND ts >= ?
+                FROM voltage WHERE station = ? AND ts >= ? AND ts <= ?
                 GROUP BY t ORDER BY t
                 """,
-                (step, step, station, since),
+                (step, step, station, since, until),
             ).fetchall()
             stats = self._db.execute(
                 "SELECT SUM(v_avg*n)/SUM(n), MIN(v_min), MAX(v_max), MAX(hi_max),"
-                " MIN(lo_min), SUM(n), COUNT(*) FROM voltage WHERE station=? AND ts>=?",
-                (station, since),
+                " MIN(lo_min), SUM(n), COUNT(*) FROM voltage WHERE station=? AND ts>=? AND ts<=?",
+                (station, since, until),
             ).fetchone()
         return {
             "step": step,
             "since": since,
+            "until": until,
             "points": [
                 {"t": r[0], "avg": round(r[1], 2), "min": round(r[2], 2),
                  "max": round(r[3], 2), "hi": round(r[4], 2), "lo": round(r[5], 2),
@@ -143,7 +158,7 @@ class Store:
                 "avg": round(stats[0], 2), "min": round(stats[1], 2),
                 "max": round(stats[2], 2), "peak_hi": round(stats[3], 2),
                 "trough_lo": round(stats[4], 2), "samples": stats[5],
-                "coverage": round(min(1.0, stats[6] * self.bucket_seconds / seconds), 3),
+                "coverage": round(min(1.0, stats[6] * self.bucket_seconds / span), 3),
             },
         }
 

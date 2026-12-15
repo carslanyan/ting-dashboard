@@ -10,6 +10,13 @@
     range: localStorage.getItem("ting.range") || "24h",
     recent: [],
     history: null,
+    baseHistory: null,
+    zoom: null,
+    histGeo: null,
+    histHover: null,
+    histDrag: null,
+    histFetchSeq: 0,
+    histZoomTimer: null,
     arrivals: [],
     drawQueued: false,
   };
@@ -354,8 +361,16 @@
     const pw = W - pad.l - pad.r, ph = H - pad.t - pad.b;
 
     let lo = Infinity, hi = -Infinity;
-    for (const [, a, b] of o.band) { lo = Math.min(lo, a); hi = Math.max(hi, b); }
-    for (const [, v] of o.line) { lo = Math.min(lo, v); hi = Math.max(hi, v); }
+    for (const [t, a, b] of o.band) {
+      if (t >= o.x0 && t <= o.x1) { lo = Math.min(lo, a); hi = Math.max(hi, b); }
+    }
+    for (const [t, v] of o.line) {
+      if (t >= o.x0 && t <= o.x1) { lo = Math.min(lo, v); hi = Math.max(hi, v); }
+    }
+    if (!isFinite(lo)) {
+      for (const [, a, b] of o.band) { lo = Math.min(lo, a); hi = Math.max(hi, b); }
+      for (const [, v] of o.line) { lo = Math.min(lo, v); hi = Math.max(hi, v); }
+    }
     if (!isFinite(lo)) { lo = 115; hi = 125; }
     const span = Math.max(hi - lo, 4);
     const mid = (hi + lo) / 2;
@@ -367,7 +382,8 @@
     // proportional and an occasional spike cannot rescale the whole line.
     const peaks = o.peak || [];
     let pLo = 0, pHi = 0;
-    for (const [, v] of peaks) { if (v > pHi) pHi = v; }
+    for (const [t, v] of peaks) { if (t >= o.x0 && t <= o.x1 && v > pHi) pHi = v; }
+    if (!pHi) { for (const [, v] of peaks) { if (v > pHi) pHi = v; } }
     const pStep = niceStep(Math.max(pHi, 1) / 2);
     pHi = Math.ceil(Math.max(pHi, 1) / pStep) * pStep;
 
@@ -458,7 +474,43 @@
       }
       c.setLineDash([]);
     }
+    // drag-to-zoom selection band
+    if (o.selection) {
+      const sx0 = Math.max(pad.l, Math.min(pad.l + pw, X(Math.min(o.selection.x0, o.selection.x1))));
+      const sx1 = Math.max(pad.l, Math.min(pad.l + pw, X(Math.max(o.selection.x0, o.selection.x1))));
+      c.fillStyle = cssVar("--chart-select");
+      c.fillRect(sx0, pad.t, Math.max(1, sx1 - sx0), ph);
+      c.strokeStyle = cssVar("--primary");
+      c.lineWidth = 1.5;
+      c.beginPath();
+      c.moveTo(Math.round(sx0) + 0.5, pad.t); c.lineTo(Math.round(sx0) + 0.5, pad.t + ph);
+      c.moveTo(Math.round(sx1) + 0.5, pad.t); c.lineTo(Math.round(sx1) + 0.5, pad.t + ph);
+      c.stroke();
+    }
+    // hover crosshair + active point markers
+    if (o.hover && o.hover.t >= o.x0 && o.hover.t <= o.x1) {
+      const hx = Math.round(X(o.hover.t)) + 0.5;
+      c.strokeStyle = cssVar("--chart-crosshair");
+      c.lineWidth = 1;
+      c.setLineDash([4, 3]);
+      c.beginPath(); c.moveTo(hx, pad.t); c.lineTo(hx, pad.t + ph); c.stroke();
+      c.setLineDash([]);
+      const ring = cssVar("--surface-low");
+      if (o.hover.v != null) {
+        const hy = Y(o.hover.v);
+        c.beginPath(); c.arc(X(o.hover.t), hy, 4.5, 0, Math.PI * 2);
+        c.fillStyle = cssVar("--chart-line"); c.fill();
+        c.lineWidth = 2; c.strokeStyle = ring; c.stroke();
+      }
+      if (o.hover.peak != null && o.peak) {
+        const py = PY(o.hover.peak);
+        c.beginPath(); c.arc(X(o.hover.t), py, 4, 0, Math.PI * 2);
+        c.fillStyle = cssVar("--chart-peak"); c.fill();
+        c.lineWidth = 2; c.strokeStyle = ring; c.stroke();
+      }
+    }
     c.restore();
+    return { pad, pw, ph, W, H, x0: o.x0, x1: o.x1, lo, hi, pLo, pHi, X, Y, PY };
   }
   function niceStep(raw) {
     const p = Math.pow(10, Math.floor(Math.log10(raw)));
@@ -467,20 +519,187 @@
   }
 
   // ---------------------------------------------------------------- history
+  const MIN_ZOOM_SPAN = 30; // seconds
+
+  const fmtPeak = (v) => (v == null || !isFinite(v) ? "—" : Number.isInteger(v) ? String(v) : v.toFixed(1));
+  const fmtDuration = (sec) => {
+    const s = Math.max(1, Math.round(sec));
+    if (s < 60) return `${s}s`;
+    if (s < 3600) {
+      const m = Math.floor(s / 60), r = s % 60;
+      return r && s < 600 ? `${m}m ${r}s` : `${Math.round(s / 60)}m`;
+    }
+    if (s < 86400) {
+      const h = Math.floor(s / 3600), m = Math.round((s % 3600) / 60);
+      return m ? `${h}h ${m}m` : `${h}h`;
+    }
+    const d = Math.floor(s / 86400), h = Math.round((s % 86400) / 3600);
+    return h ? `${d}d ${h}h` : `${d}d`;
+  };
+  const fmtRange = (t0, t1) => {
+    const d0 = new Date(t0 * 1000), d1 = new Date(t1 * 1000);
+    const sameDay = d0.toDateString() === d1.toDateString();
+    const withSec = (t1 - t0) < 600;
+    const tOpt = withSec
+      ? { hour: "numeric", minute: "2-digit", second: "2-digit" }
+      : { hour: "numeric", minute: "2-digit" };
+    const dOpt = { month: "short", day: "numeric", ...tOpt };
+    return sameDay
+      ? `${d0.toLocaleString([], dOpt)} – ${d1.toLocaleTimeString([], tOpt)}`
+      : `${d0.toLocaleString([], dOpt)} – ${d1.toLocaleString([], dOpt)}`;
+  };
+  const fmtBucketTime = (t, step, span) => {
+    const d = new Date(t * 1000);
+    const showDate = span > 86400 || d.toDateString() !== new Date().toDateString();
+    if (step < 60) {
+      const opt = { hour: "numeric", minute: "2-digit", second: "2-digit" };
+      if (showDate) { opt.month = "short"; opt.day = "numeric"; }
+      return d.toLocaleString([], opt);
+    }
+    const d1 = new Date((t + step) * 1000);
+    const tOpt = { hour: "numeric", minute: "2-digit" };
+    const startOpt = showDate ? { month: "short", day: "numeric", ...tOpt } : tOpt;
+    return `${d.toLocaleString([], startOpt)} – ${d1.toLocaleTimeString([], tOpt)}`;
+  };
+
+  function histBaseBounds() {
+    const b = st.baseHistory || st.history;
+    if (!b) return null;
+    return { x0: b.since, x1: b.until || Date.now() / 1000 };
+  }
+
+  function updateZoomUI() {
+    const resetBtn = $("hist-zoom-reset");
+    const win = $("hist-window");
+    const zoomOutBtn = $("hist-zoom-out");
+    const zoomInBtn = $("hist-zoom-in");
+    const hasData = !!(st.history && (st.history.points?.length || st.zoom));
+    if (zoomOutBtn) zoomOutBtn.disabled = !st.zoom;
+    if (zoomInBtn) zoomInBtn.disabled = !hasData || (st.zoom && (st.zoom.x1 - st.zoom.x0) <= MIN_ZOOM_SPAN + 1);
+    if (resetBtn) resetBtn.hidden = !st.zoom;
+    if (!win) return;
+    if (st.histDrag?.mode === "zoom") {
+      const a = Math.min(st.histDrag.startT, st.histDrag.curT);
+      const b = Math.max(st.histDrag.startT, st.histDrag.curT);
+      win.textContent = `Selecting ${fmtRange(a, b)} (${fmtDuration(b - a)})`;
+    } else if (st.zoom) {
+      win.textContent = `${fmtRange(st.zoom.x0, st.zoom.x1)} (${fmtDuration(st.zoom.x1 - st.zoom.x0)}) · Shift+drag to pan · Double-click to reset`;
+    } else {
+      win.textContent = "Drag or scroll to zoom · Hover to inspect";
+    }
+  }
+
   async function loadHistory() {
     if (!st.station) return;
+    const seq = ++st.histFetchSeq;
     try {
-      st.history = await getJSON(`/api/history?station=${encodeURIComponent(st.station)}&range=${st.range}`);
+      const data = await getJSON(`/api/history?station=${encodeURIComponent(st.station)}&range=${st.range}`);
+      if (seq !== st.histFetchSeq) return;
+      st.baseHistory = data;
+      if (!st.zoom) st.history = data;
     } catch (e) {
-      st.history = null;
+      if (seq !== st.histFetchSeq) return;
+      if (!st.zoom) st.history = null;
     }
+    updateZoomUI();
     drawHistory();
+  }
+
+  async function fetchZoomedHistory(x0, x1) {
+    if (!st.station) return;
+    const seq = ++st.histFetchSeq;
+    try {
+      const url = `/api/history?station=${encodeURIComponent(st.station)}&since=${Math.floor(x0)}&until=${Math.ceil(x1)}`;
+      const data = await getJSON(url);
+      if (seq !== st.histFetchSeq || !st.zoom) return;
+      st.history = data;
+      drawHistory();
+      if (st.histHover) updateHistHover(st.histHover.px, st.histHover.py);
+    } catch { /* keep current view */ }
+  }
+
+  function scheduleZoomFetch(x0, x1, immediate) {
+    clearTimeout(st.histZoomTimer);
+    if (immediate) {
+      fetchZoomedHistory(x0, x1);
+    } else {
+      st.histZoomTimer = setTimeout(() => fetchZoomedHistory(x0, x1), 160);
+    }
+  }
+
+  function setZoom(x0, x1, { fetchImmediate = false } = {}) {
+    const base = histBaseBounds();
+    const now = Date.now() / 1000;
+    let a = Math.min(x0, x1);
+    let b = Math.max(x0, x1);
+    if (b - a < MIN_ZOOM_SPAN) {
+      const mid = (a + b) / 2;
+      a = mid - MIN_ZOOM_SPAN / 2;
+      b = mid + MIN_ZOOM_SPAN / 2;
+    }
+    if (b > now) { a -= (b - now); b = now; }
+    if (base) {
+      const baseSpan = base.x1 - base.x0;
+      if (b - a >= baseSpan * 0.995) {
+        resetZoom();
+        return;
+      }
+      if (a < base.x0) { b += (base.x0 - a); a = base.x0; }
+      if (b > base.x1) { a -= (b - base.x1); b = base.x1; }
+      a = Math.max(base.x0, a);
+      b = Math.min(base.x1, b);
+    }
+    st.zoom = { x0: a, x1: b };
+    st.histHover = null;
+    hideHistTooltip();
+    updateZoomUI();
+    drawHistory();
+    scheduleZoomFetch(a, b, fetchImmediate);
+  }
+
+  function resetZoom() {
+    clearTimeout(st.histZoomTimer);
+    st.zoom = null;
+    st.histHover = null;
+    hideHistTooltip();
+    if (st.baseHistory) {
+      st.history = st.baseHistory;
+      updateZoomUI();
+      drawHistory();
+    } else {
+      updateZoomUI();
+      loadHistory();
+    }
+  }
+
+  function zoomBy(factor, anchorT) {
+    const cur = st.zoom || histBaseBounds();
+    if (!cur) return;
+    const span = cur.x1 - cur.x0;
+    const anchor = anchorT != null ? anchorT : (cur.x0 + cur.x1) / 2;
+    const ratio = Math.max(0, Math.min(1, (anchor - cur.x0) / span));
+    const newSpan = Math.max(MIN_ZOOM_SPAN, span * factor);
+    const base = histBaseBounds();
+    if (base && newSpan >= (base.x1 - base.x0) * 0.995) {
+      resetZoom();
+      return;
+    }
+    const nx0 = anchor - ratio * newSpan;
+    const nx1 = nx0 + newSpan;
+    setZoom(nx0, nx1);
+  }
+
+  function panBy(fraction) {
+    if (!st.zoom) return;
+    const span = st.zoom.x1 - st.zoom.x0;
+    const dt = span * fraction;
+    setZoom(st.zoom.x0 + dt, st.zoom.x1 + dt);
   }
 
   function drawHistory() {
     const h = st.history;
     const pts = h?.points || [];
-    $("hist-empty").hidden = pts.length > 0;
+    $("hist-empty").hidden = pts.length > 0 || !!st.zoom;
     const stats = h?.stats;
     const statEl = (label, val) => {
       const s = el("div", "stat");
@@ -495,28 +714,253 @@
       statEl("Highest peak", `${fmtV(stats.peak_hi)} V`),
       statEl("Coverage", `${Math.round(stats.coverage * 100)}%`),
     ] : []));
-    if (!h) return;
-    drawChart($("hist-chart"), {
-      x0: h.since, x1: Date.now() / 1000,
+    if (!h) { st.histGeo = null; return; }
+    const x0 = st.zoom ? st.zoom.x0 : h.since;
+    const x1 = st.zoom ? st.zoom.x1 : (h.until || Date.now() / 1000);
+    const selection = st.histDrag?.mode === "zoom"
+      ? { x0: st.histDrag.startT, x1: st.histDrag.curT } : null;
+    const hover = (!st.histDrag && st.histHover) ? {
+      t: st.histHover.pt ? st.histHover.pt.t + h.step / 2 : st.histHover.t,
+      v: st.histHover.pt ? st.histHover.pt.avg : null,
+      peak: st.histHover.pt && st.histHover.pt.peak != null ? st.histHover.pt.peak : null,
+    } : null;
+    st.histGeo = drawChart($("hist-chart"), {
+      x0, x1,
       line: pts.map((p) => [p.t + h.step / 2, p.avg]),
       band: pts.map((p) => [p.t + h.step / 2, p.lo, p.hi]),
       peak: pts.map((p) => [p.t + h.step / 2, p.peak]).filter(([, v]) => v != null),
       peakDash: [5, 3],
       gapAfter: h.step * 3,
+      selection,
+      hover,
       tick: (t, step) => {
         const d = new Date(t * 1000);
-        return step >= 86400 ? d.toLocaleDateString([], { month: "short", day: "numeric" })
-          : d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+        if (step >= 86400) return d.toLocaleDateString([], { month: "short", day: "numeric" });
+        return d.toLocaleTimeString([], step < 60
+          ? { hour: "numeric", minute: "2-digit", second: "2-digit" }
+          : { hour: "numeric", minute: "2-digit" });
       },
     });
   }
 
+  function findNearestHistPoint(t) {
+    const h = st.history;
+    const pts = h?.points;
+    if (!pts || !pts.length) return null;
+    const half = h.step / 2;
+    let lo = 0, hi = pts.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (pts[mid].t + half < t) lo = mid + 1;
+      else hi = mid;
+    }
+    let best = pts[lo];
+    if (lo > 0) {
+      const prev = pts[lo - 1];
+      if (Math.abs((prev.t + half) - t) < Math.abs((best.t + half) - t)) best = prev;
+    }
+    const geo = st.histGeo;
+    const span = geo ? (geo.x1 - geo.x0) : 3600;
+    const maxDist = Math.max(h.step * 2, span * 0.03);
+    return Math.abs((best.t + half) - t) <= maxDist ? best : null;
+  }
+
+  function hideHistTooltip() {
+    const tip = $("hist-tooltip");
+    if (tip) tip.hidden = true;
+  }
+
+  function renderHistTooltip(hover) {
+    const tip = $("hist-tooltip");
+    const geo = st.histGeo;
+    const h = st.history;
+    if (!tip || !geo || !h || !hover) { hideHistTooltip(); return; }
+    const pt = hover.pt;
+    const span = geo.x1 - geo.x0;
+    const timeText = pt
+      ? fmtBucketTime(pt.t, h.step, span)
+      : fmtBucketTime(hover.t, Math.min(h.step, 5), span);
+
+    const rows = [el("div", "tip-time", timeText)];
+    if (pt) {
+      const addRow = (swatchCls, label, value) => {
+        const r = el("div", "tip-row");
+        const k = el("span", "tip-key");
+        k.append(el("i", `swatch ${swatchCls}`), document.createTextNode(label));
+        r.append(k, el("span", "tip-val mono", value));
+        rows.push(r);
+      };
+      addRow("line", "Voltage", `${fmtV(pt.avg)} V`);
+      addRow("band", "High / Low", `${fmtV(pt.hi)} / ${fmtV(pt.lo)} V`);
+      const peakStr = pt.peak_hi != null && pt.peak_hi !== pt.peak
+        ? `${fmtPeak(pt.peak)} avg · ${fmtPeak(pt.peak_hi)} max`
+        : fmtPeak(pt.peak);
+      addRow("peak", "Hi-Fi peaks", peakStr);
+    } else {
+      rows.push(el("div", "tip-empty muted", "No data recorded"));
+    }
+    tip.replaceChildren(...rows);
+    tip.hidden = false;
+
+    const anchorX = geo.X(pt ? pt.t + h.step / 2 : hover.t);
+    const tipW = tip.offsetWidth;
+    const tipH = tip.offsetHeight;
+    let left = anchorX + 14;
+    if (left + tipW > geo.W - geo.pad.r) left = anchorX - tipW - 14;
+    left = Math.max(8, Math.min(geo.W - tipW - 8, left));
+    let top = Math.max(geo.pad.t + 6, Math.min(geo.H - geo.pad.b - tipH - 6, hover.py - tipH / 2));
+    tip.style.left = `${Math.round(left)}px`;
+    tip.style.top = `${Math.round(top)}px`;
+  }
+
+  function updateHistHover(px, py) {
+    const geo = st.histGeo;
+    if (!geo || !st.history) { st.histHover = null; hideHistTooltip(); return; }
+    if (px < geo.pad.l || px > geo.W - geo.pad.r || py < geo.pad.t || py > geo.H - geo.pad.b) {
+      if (st.histHover) {
+        st.histHover = null;
+        hideHistTooltip();
+        drawHistory();
+      }
+      return;
+    }
+    const t = geo.x0 + ((px - geo.pad.l) / geo.pw) * (geo.x1 - geo.x0);
+    const pt = findNearestHistPoint(t);
+    st.histHover = { t, pt, px, py };
+    drawHistory();
+    renderHistTooltip(st.histHover);
+  }
+
+  function initHistoryInteractions() {
+    const canvas = $("hist-chart");
+    if (!canvas) return;
+    const toLocal = (e) => {
+      const r = canvas.getBoundingClientRect();
+      return { px: e.clientX - r.left, py: e.clientY - r.top };
+    };
+    const pxToTime = (px) => {
+      const g = st.histGeo;
+      const clamped = Math.max(g.pad.l, Math.min(g.pad.l + g.pw, px));
+      return g.x0 + ((clamped - g.pad.l) / g.pw) * (g.x1 - g.x0);
+    };
+
+    canvas.addEventListener("pointerdown", (e) => {
+      if (e.button !== 0 && e.button !== 1) return;
+      const g = st.histGeo;
+      if (!g || !st.history) return;
+      const { px, py } = toLocal(e);
+      if (px < g.pad.l || px > g.W - g.pad.r || py < g.pad.t || py > g.H - g.pad.b) return;
+      const wantPan = (e.shiftKey || e.button === 1) && !!st.zoom;
+      const t = pxToTime(px);
+      st.histDrag = {
+        mode: wantPan ? "pan" : "zoom",
+        pointerId: e.pointerId,
+        startX: px,
+        curX: px,
+        startT: t,
+        curT: t,
+        origX0: g.x0,
+        origX1: g.x1,
+      };
+      st.histHover = null;
+      hideHistTooltip();
+      canvas.setPointerCapture(e.pointerId);
+      canvas.classList.toggle("panning", wantPan);
+      if (wantPan) e.preventDefault();
+    });
+
+    canvas.addEventListener("pointermove", (e) => {
+      const g = st.histGeo;
+      if (!g) return;
+      const { px, py } = toLocal(e);
+      if (st.histDrag) {
+        if (st.histDrag.mode === "zoom") {
+          st.histDrag.curX = Math.max(g.pad.l, Math.min(g.pad.l + g.pw, px));
+          st.histDrag.curT = pxToTime(st.histDrag.curX);
+          updateZoomUI();
+          drawHistory();
+        } else {
+          const dt = -((px - st.histDrag.startX) / g.pw) * (st.histDrag.origX1 - st.histDrag.origX0);
+          setZoom(st.histDrag.origX0 + dt, st.histDrag.origX1 + dt);
+        }
+        return;
+      }
+      updateHistHover(px, py);
+    });
+
+    const endDrag = (e) => {
+      if (!st.histDrag) return;
+      const drag = st.histDrag;
+      st.histDrag = null;
+      canvas.classList.remove("panning");
+      if (canvas.hasPointerCapture(drag.pointerId)) canvas.releasePointerCapture(drag.pointerId);
+      if (drag.mode === "zoom") {
+        if (Math.abs(drag.curX - drag.startX) >= 8) {
+          setZoom(drag.startT, drag.curT, { fetchImmediate: true });
+        } else {
+          updateZoomUI();
+          drawHistory();
+          if (e) {
+            const { px, py } = toLocal(e);
+            updateHistHover(px, py);
+          }
+        }
+      } else if (st.zoom) {
+        scheduleZoomFetch(st.zoom.x0, st.zoom.x1, true);
+      }
+    };
+    canvas.addEventListener("pointerup", endDrag);
+    canvas.addEventListener("pointercancel", () => endDrag(null));
+
+    canvas.addEventListener("pointerleave", () => {
+      if (st.histDrag) return;
+      if (st.histHover) {
+        st.histHover = null;
+        hideHistTooltip();
+        drawHistory();
+      }
+    });
+
+    canvas.addEventListener("dblclick", () => {
+      if (st.zoom) resetZoom();
+    });
+
+    canvas.addEventListener("wheel", (e) => {
+      const g = st.histGeo;
+      if (!g || !st.history) return;
+      const { px, py } = toLocal(e);
+      if (px < g.pad.l || px > g.W - g.pad.r || py < g.pad.t || py > g.H - g.pad.b) return;
+      e.preventDefault();
+      const anchorT = pxToTime(px);
+      const factor = e.deltaY < 0 ? 0.72 : 1 / 0.72;
+      zoomBy(factor, anchorT);
+    }, { passive: false });
+
+    canvas.addEventListener("keydown", (e) => {
+      if (e.key === "+" || e.key === "=") { e.preventDefault(); zoomBy(0.6); }
+      else if (e.key === "-" || e.key === "_") { e.preventDefault(); zoomBy(1 / 0.6); }
+      else if (e.key === "ArrowLeft" && st.zoom) { e.preventDefault(); panBy(-0.2); }
+      else if (e.key === "ArrowRight" && st.zoom) { e.preventDefault(); panBy(0.2); }
+      else if ((e.key === "Escape" || e.key === "0") && st.zoom) { e.preventDefault(); resetZoom(); }
+    });
+
+    $("hist-zoom-in")?.addEventListener("click", () => zoomBy(0.5));
+    $("hist-zoom-out")?.addEventListener("click", () => zoomBy(2));
+    $("hist-zoom-reset")?.addEventListener("click", () => resetZoom());
+  }
+
   function setRange(r) {
     st.range = r;
+    st.zoom = null;
+    st.baseHistory = null;
+    st.histHover = null;
+    clearTimeout(st.histZoomTimer);
+    hideHistTooltip();
     localStorage.setItem("ting.range", r);
     for (const b of $("range-seg").querySelectorAll("button")) {
       b.setAttribute("aria-checked", String(b.dataset.range === r));
     }
+    updateZoomUI();
     loadHistory();
   }
   $("range-seg").addEventListener("click", (e) => {
@@ -562,6 +1006,12 @@
     if (st.station) localStorage.setItem("ting.station", st.station);
     st.recent = [];
     st.arrivals = [];
+    st.zoom = null;
+    st.baseHistory = null;
+    st.histHover = null;
+    clearTimeout(st.histZoomTimer);
+    hideHistTooltip();
+    updateZoomUI();
     renderHero();
     requestDraw();
     if (!st.station) return;
@@ -675,14 +1125,15 @@
 
   // ---------------------------------------------------------------- boot
   applyTheme(theme);
+  initHistoryInteractions();
   setRange(st.range);
   loadSession();
   loadMeta();
   connect();
-  setInterval(loadHistory, 60000);
+  setInterval(() => { if (!st.zoom) loadHistory(); }, 60000);
   setInterval(loadEvents, 60000);
   new ResizeObserver(() => { requestDraw(); drawHistory(); }).observe(document.querySelector(".content"));
   document.addEventListener("visibilitychange", () => {
-    if (!document.hidden) { loadHistory(); requestDraw(); }
+    if (!document.hidden) { if (!st.zoom) loadHistory(); requestDraw(); }
   });
 })();

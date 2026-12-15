@@ -4,6 +4,14 @@ All notable changes to this project. It follows
 [Semantic Versioning](https://semver.org/): breaking configuration or storage
 changes bump the major version.
 
+## [1.0.4] — 2026-12-15
+
+### Added
+
+- Interactive history chart: hover crosshair and floating tooltip showing timestamp, average/high/low voltage, and Hi-Fi peak counts (average and max).
+- Drag-to-zoom, scroll-wheel zoom, `Shift`+drag panning, zoom toolbar (`+`, `−`, `Reset zoom`), double-click reset, and keyboard shortcuts on the history graph.
+- Custom `since`/`until` time-window support on `/api/history` so zoomed-in views load full stored bucket resolution (5s) and accurate stats for the selected range.
+
 ## [1.0.1] — 2026-11-17
 
 ### Added

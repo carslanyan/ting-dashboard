@@ -314,3 +314,71 @@ async def test_live_chart_plots_hifi_alongside_voltage(aiohttp_client, tmp_path,
 
     html = (await (await cl.get("/")).text())
     assert "Hi-Fi" in html, "the live chart legend does not name the hi-fi line"
+
+
+def test_store_history_custom_window(tmp_path):
+    """Zooming into a sub-range returns full-resolution buckets for that slice."""
+    s = Store(str(tmp_path), 5)
+    now = int(time.time())
+    base = now - now % 5 - 3600
+    # Write 10 minutes of 5s buckets starting 1 hour ago, with a distinct spike in the middle.
+    for i in range(120):
+        t = base + i * 5
+        v = 125.0 if 40 <= i < 60 else 120.0
+        peak = 5.0 if 40 <= i < 60 else 1.0
+        s.add_sample("S1", t, v, v + 0.5, v - 0.5, peak)
+    s.flush_all()
+
+    # Zoomed window covering only the spike (20 buckets = 100s)
+    since = base + 40 * 5
+    until = base + 59 * 5
+    h = s.history("S1", since=since, until=until)
+    assert h["since"] == since and h["until"] == until
+    assert h["step"] == 5
+    assert len(h["points"]) == 20
+    assert all(p["avg"] == 125.0 and p["peak"] == 5.0 and p["peak_hi"] == 5.0 for p in h["points"])
+    assert h["stats"]["avg"] == 125.0
+    assert h["stats"]["samples"] == 20
+
+
+async def test_api_history_custom_window_and_interactive_ui(aiohttp_client, tmp_path, monkeypatch):
+    from app import const, main
+
+    monkeypatch.setattr(const, "DATA_DIR", str(tmp_path))
+    cl = await aiohttp_client(main.make_app(demo=True))
+    state = None
+    for _ in range(50):
+        state = await (await cl.get("/api/state")).json()
+        if state["latest"]:
+            break
+        await asyncio.sleep(0.1)
+    assert state and state["latest"]
+    serial = state["devices"][0]["serial"]
+
+    full = await (await cl.get(f"/api/history?station={serial}&range=24h")).json()
+    assert full["until"] > full["since"]
+    assert full["step"] > 5  # 24h is downsampled
+
+    # Zoom into a 10-minute slice in the middle of the 24h backfill
+    mid = (full["since"] + full["until"]) // 2
+    zoomed = await (await cl.get(f"/api/history?station={serial}&since={mid - 300}&until={mid + 300}")).json()
+    assert zoomed["range"] == "custom"
+    assert zoomed["step"] == 5  # full bucket resolution
+    assert zoomed["since"] == mid - 300 and zoomed["until"] == mid + 300
+    assert len(zoomed["points"]) > 50
+    assert all(mid - 300 <= p["t"] <= mid + 300 for p in zoomed["points"])
+
+    # Invalid custom window parameters return 400
+    assert (await cl.get(f"/api/history?station={serial}&since={mid}")).status == 400
+    assert (await cl.get(f"/api/history?station={serial}&until={mid}")).status == 400
+    assert (await cl.get(f"/api/history?station={serial}&since={mid}&until={mid}")).status == 400
+    assert (await cl.get(f"/api/history?station={serial}&since={mid + 10}&until={mid}")).status == 400
+    assert (await cl.get(f"/api/history?station={serial}&since=abc&until={mid}")).status == 400
+
+    # Interactive chart markup and client wiring are present
+    html = await (await cl.get("/")).text()
+    assert 'id="hist-tooltip"' in html
+    assert 'id="hist-zoom-reset"' in html
+    js = await (await cl.get("/static/app.js")).text()
+    assert "initHistoryInteractions" in js
+    assert "&since=" in js and "&until=" in js
