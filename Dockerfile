@@ -17,20 +17,18 @@ LABEL org.opencontainers.image.title="Ting Dashboard" \
       org.opencontainers.image.licenses="MIT" \
       org.opencontainers.image.version="${TING_VERSION}"
 
-COPY VERSION ./
-COPY app ./app
-COPY static ./static
-COPY THIRD_PARTY_LICENSE_ha-whisker-ting ./
+# Create fresh files without importing NAS permissions or extended attributes.
+ARG TING_UID=10001
+ARG TING_GID=10001
+RUN --mount=type=bind,target=/src \
+    test "$TING_UID" -gt 0 && test "$TING_GID" -gt 0 \
+ && cp -R --no-preserve=mode,ownership,xattr /src/app /src/static /src/VERSION /src/THIRD_PARTY_LICENSE_ha-whisker-ting . \
+ && chown -R "$TING_UID:$TING_GID" /srv /data \
+ && chmod -R u=rwX,go=rX /srv
 
-# Archive extraction on NAS hosts can leave source files owner-only.
-# Compose may override USER with any non-root UID.
-RUN chmod 0755 /srv \
- && find app static -type d -exec chmod 0755 {} + \
- && find app static -type f -exec chmod 0644 {} + \
- && chmod 0644 VERSION THIRD_PARTY_LICENSE_ha-whisker-ting
-
-USER ting
-RUN python -c "import app.main; open('static/index.html', 'rb').close()"
+USER ${TING_UID}:${TING_GID}
+RUN id && ls -ldn /srv app app/__init__.py static static/index.html \
+ && python -c "import app.main; open('static/index.html', 'rb').close()"
 EXPOSE 8097
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s \
   CMD python -c "import urllib.request,sys; urllib.request.urlopen('http://127.0.0.1:8097/healthz', timeout=4)" || exit 1
