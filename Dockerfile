@@ -22,9 +22,9 @@ ARG TING_UID=10001
 ARG TING_GID=10001
 RUN --mount=type=bind,target=/src \
     test "$TING_UID" -gt 0 && test "$TING_GID" -gt 0 \
+ && umask 022 \
  && cp -R --no-preserve=mode,ownership,xattr /src/app /src/static /src/VERSION /src/THIRD_PARTY_LICENSE_ha-whisker-ting . \
- && chown -R "$TING_UID:$TING_GID" /srv /data \
- && chmod -R u=rwX,go=rX /srv
+ && chown -R "$TING_UID:$TING_GID" /srv /data
 
 USER ${TING_UID}:${TING_GID}
 RUN id && ls -ldn /srv app app/__init__.py static static/index.html \
