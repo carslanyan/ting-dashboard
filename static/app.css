@@ -396,3 +396,7 @@ h2 { font-size: 16px; letter-spacing: .1px; }
   padding: 8px 14px 10px; font-size: 12px; line-height: 1.5; color: var(--on-surface-variant);
 }
 .footer { display: flex; flex-wrap: wrap; gap: 4px 16px; justify-content: space-between; }
+
+.quality-history .chart-wrap { height: 175px; }
+.quality-history .card-head { margin: 18px 0 10px; border-top: 1px solid var(--outline-variant); padding-top: 16px; }
+.quality-history .stats { margin: 0; }

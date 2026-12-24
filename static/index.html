@@ -127,6 +127,23 @@
         <div class="chart-tooltip" id="hist-tooltip" hidden></div>
         <div class="empty" id="hist-empty" hidden>No history recorded for this range yet. Data is saved while the dashboard is running.</div>
       </div>
+      <p class="muted small">Zoom or hover on voltage to inspect all three charts. Shading below shows the minimum and maximum.</p>
+      <section class="quality-history" aria-label="Power quality history">
+        <div class="card-head wrap">
+          <h2>Total harmonic distortion (%)</h2>
+          <div class="stats" id="thd-stats"></div>
+        </div>
+        <div class="chart-wrap" hidden>
+          <canvas id="thd-chart" role="img" aria-label="THD history in percent"></canvas>
+        </div>
+        <div class="card-head wrap">
+          <h2>Frequency (Hz)</h2>
+          <div class="stats" id="frequency-stats"></div>
+        </div>
+        <div class="chart-wrap" hidden>
+          <canvas id="frequency-chart" role="img" aria-label="Line frequency history in hertz"></canvas>
+        </div>
+      </section>
     </article>
 
     <section class="grid-2">

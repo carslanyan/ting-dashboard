@@ -44,24 +44,30 @@ that needs no internet access to render.
 - **Docker-first** — one container, one volume, runs as your own uid/gid so the
   data directory stays yours
 
+## THD and line frequency history
+
+This fork of [joescars/ting-dashboard](https://github.com/joescars/ting-dashboard)
+adds synchronized THD (%) and frequency (Hz) charts under voltage. Zoom or hover
+on voltage to inspect the same interval on all three. The service collects while
+running and connected to Ting, even when no browser is open. It cannot recover
+samples from before installation or from cloud interruptions.
+
+The history API adds `thd` and `frequency` to each point and range summary.
+Each is either `null` or an object with `avg`, `min`, `max`, and `samples`.
+Averages are weighted by each metric's own sample count. Missing samples are
+excluded. A bucket with no readings is blank. Existing voltage data is retained
+during the automatic schema upgrade. Back up the stopped data directory before
+upgrading. Older versions cannot safely write to the new schema.
+
+Build from this fork. Upstream images lack these changes.
+For QNAP, see [Container Station setup](QNAP.md) instead of the generic steps below.
+
 ## Quick start
 
 ```bash
-git clone https://github.com/joescars/ting-dashboard.git
+git clone https://github.com/carslanyan/ting-dashboard.git
 cd ting-dashboard
 ./scripts/setup.sh          # creates .env with a generated password, builds
-docker compose up -d
-```
-
-Prefer the prebuilt image over a local build? Copy
-[`examples/docker-compose.yml`](examples/docker-compose.yml) instead — same stack,
-pinned to the released tag, no clone-and-build:
-
-```bash
-mkdir -p ~/ting && cd ~/ting
-curl -O https://raw.githubusercontent.com/joescars/ting-dashboard/main/examples/docker-compose.yml
-curl -o .env https://raw.githubusercontent.com/joescars/ting-dashboard/main/.env.example
-$EDITOR .env                      # set DASHBOARD_PASSWORD
 docker compose up -d
 ```
 

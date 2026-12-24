@@ -357,7 +357,7 @@
     const font = getComputedStyle(document.body).fontFamily;
     c.font = `12px ${font}`;
     // A right-hand axis is only reserved when a second (peak) series is drawn.
-    const pad = { l: 44, r: o.peak ? 40 : 8, t: 8, b: 24 };
+    const pad = { l: 44, r: o.peak || o.metric ? 40 : 8, t: 8, b: 24 };
     const pw = W - pad.l - pad.r, ph = H - pad.t - pad.b;
 
     let lo = Infinity, hi = -Infinity;
@@ -372,9 +372,14 @@
       for (const [, v] of o.line) { lo = Math.min(lo, v); hi = Math.max(hi, v); }
     }
     if (!isFinite(lo)) { lo = 115; hi = 125; }
-    const span = Math.max(hi - lo, 4);
+    const span = Math.max(hi - lo, o.metric ? 0.05 : 4);
     const mid = (hi + lo) / 2;
-    lo = Math.floor(mid - span * 0.65); hi = Math.ceil(mid + span * 0.65);
+    if (o.metric) {
+      lo = mid - span * 0.65;
+      hi = mid + span * 0.65;
+    } else {
+      lo = Math.floor(mid - span * 0.65); hi = Math.ceil(mid + span * 0.65);
+    }
 
     // The peak series shares the x axis but gets its own y scale: peak counts
     // are small integers (0-5) and voltage is ~120 V, so one shared axis would
@@ -394,8 +399,8 @@
     // shade outside the ANSI range A band (only visible when voltage strays)
     c.fillStyle = cssVar("--chart-out");
     const yHi = Y(NOMINAL.hi), yLo = Y(NOMINAL.lo);
-    if (yHi > pad.t) c.fillRect(pad.l, pad.t, pw, Math.min(yHi, pad.t + ph) - pad.t);
-    if (yLo < pad.t + ph) c.fillRect(pad.l, Math.max(yLo, pad.t), pw, pad.t + ph - Math.max(yLo, pad.t));
+    if (!o.metric && yHi > pad.t) c.fillRect(pad.l, pad.t, pw, Math.min(yHi, pad.t + ph) - pad.t);
+    if (!o.metric && yLo < pad.t + ph) c.fillRect(pad.l, Math.max(yLo, pad.t), pw, pad.t + ph - Math.max(yLo, pad.t));
 
     // grid + y labels
     c.strokeStyle = cssVar("--chart-grid");
@@ -406,7 +411,7 @@
     for (let v = Math.ceil(lo / ystep) * ystep; v <= hi; v += ystep) {
       const y = Math.round(Y(v)) + 0.5;
       c.beginPath(); c.moveTo(pad.l, y); c.lineTo(W - pad.r, y); c.stroke();
-      c.fillText(`${+v.toFixed(1)}`, pad.l - 8, y);
+      c.fillText(`${+v.toFixed(o.metric ? 2 : 1)}`, pad.l - 8, y);
     }
     // right-hand scale for the peak series, labelled so the two lines are not
     // mistaken for the same units
@@ -714,6 +719,16 @@
       statEl("Highest peak", `${fmtV(stats.peak_hi)} V`),
       statEl("Coverage", `${Math.round(stats.coverage * 100)}%`),
     ] : []));
+    for (const key of ["thd", "frequency"]) {
+      const metric = stats?.[key];
+      $(key + "-chart").parentElement.hidden = !metric;
+      $(key + "-stats").replaceChildren(...(metric ? [
+        statEl("Average", metric.avg.toFixed(3)),
+        statEl("Minimum", metric.min.toFixed(3)),
+        statEl("Maximum", metric.max.toFixed(3)),
+        statEl("Samples", metric.samples.toLocaleString()),
+      ] : [el("span", "muted small", "No readings in this range")]));
+    }
     if (!h) { st.histGeo = null; return; }
     const x0 = st.zoom ? st.zoom.x0 : h.since;
     const x1 = st.zoom ? st.zoom.x1 : (h.until || Date.now() / 1000);
@@ -724,7 +739,7 @@
       v: st.histHover.pt ? st.histHover.pt.avg : null,
       peak: st.histHover.pt && st.histHover.pt.peak != null ? st.histHover.pt.peak : null,
     } : null;
-    st.histGeo = drawChart($("hist-chart"), {
+    const chart = {
       x0, x1,
       line: pts.map((p) => [p.t + h.step / 2, p.avg]),
       band: pts.map((p) => [p.t + h.step / 2, p.lo, p.hi]),
@@ -740,7 +755,19 @@
           ? { hour: "numeric", minute: "2-digit", second: "2-digit" }
           : { hour: "numeric", minute: "2-digit" });
       },
-    });
+    };
+    st.histGeo = drawChart($("hist-chart"), chart);
+    for (const key of ["thd", "frequency"]) {
+      if (!stats?.[key]) continue;
+      const samples = pts.filter(p => p[key]);
+      drawChart($(key + "-chart"), {
+        ...chart, metric: key, peak: null, gapAfter: h.step * 1.5,
+        line: samples.map(p => [p.t + h.step / 2, p[key].avg]),
+        band: samples.map(p => [p.t + h.step / 2, p[key].min, p[key].max]),
+        hover: hover && { t: hover.t, v: st.histHover.pt?.[key]?.avg },
+      });
+    }
+
   }
 
   function findNearestHistPoint(t) {
@@ -796,6 +823,8 @@
         ? `${fmtPeak(pt.peak)} avg · ${fmtPeak(pt.peak_hi)} max`
         : fmtPeak(pt.peak);
       addRow("peak", "Hi-Fi peaks", peakStr);
+      if (pt.thd) addRow("line", "THD", pt.thd.avg.toFixed(2) + " %");
+      if (pt.frequency) addRow("line", "Frequency", pt.frequency.avg.toFixed(3) + " Hz");
     } else {
       rows.push(el("div", "tip-empty muted", "No data recorded"));
     }

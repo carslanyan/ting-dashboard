@@ -1,0 +1,38 @@
+services:
+  ting:
+    image: ${TING_IMAGE:-ting-dashboard:quality}
+    build:
+      context: .
+      args:
+        TING_VERSION: ${TING_VERSION:-dev}
+    container_name: ting-dashboard
+    restart: unless-stopped
+    user: "${TING_UID:?Set TING_UID}:${TING_GID:?Set TING_GID}"
+    environment:
+      DASHBOARD_PASSWORD: "${DASHBOARD_PASSWORD:?Set a private dashboard password in .env}"
+      TING_BUCKET_SECONDS: "5"
+      TING_RETENTION_DAYS: "90"
+      TING_DATA_DIR: /data
+      PORT: "8097"
+    ports:
+      - "127.0.0.1:${TING_PORT:-8097}:8097"
+    volumes:
+      - ./data:/data
+    read_only: true
+    tmpfs:
+      - /tmp
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8097/healthz', timeout=4)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import sqlite3
 import threading
 import time
@@ -40,13 +41,51 @@ CREATE TABLE IF NOT EXISTS notifications (
 MAX_POINTS = 720
 
 
+class Metric:
+    """Missing readings contribute neither a zero nor a sample."""
+
+    def __init__(self):
+        self.n = 0
+        self.total = 0.0
+        self.low = self.high = None
+
+    def add(self, value):
+        if type(value) not in (float, int) or not math.isfinite(value):
+            return
+        self.low = value if not self.n else min(value, self.low)
+        self.high = value if not self.n else max(value, self.high)
+        self.total += value
+        self.n += 1
+
+    def values(self):
+        return self.n, self.total, self.low, self.high
+
+
+def quality(row, start):
+    result = {}
+    for name in ("thd", "frequency"):
+        n, total, low, high = row[start:start + 4]
+        result[name] = None if not n else {
+            "samples": n, "avg": round(total / n, 4), "min": low, "max": high
+        }
+        start += 4
+    return result
+
+
+QUALITY_SQL = """
+    SUM(thd_n), SUM(thd_total), MIN(thd_min), MAX(thd_max),
+    SUM(frequency_n), SUM(frequency_total), MIN(frequency_min), MAX(frequency_max)
+"""
+
+
 class Bucket:
-    __slots__ = ("ts", "n", "total", "vmin", "vmax", "hi", "lo", "peak_total", "peak_max")
+    __slots__ = ("ts", "n", "total", "vmin", "vmax", "hi", "lo", "peak_total", "peak_max", "thd", "frequency")
 
     def __init__(self, ts: int) -> None:
         self.ts, self.n, self.total = ts, 0, 0.0
         self.vmin = self.lo = float("inf")
         self.vmax = self.hi = float("-inf")
+        self.thd, self.frequency = Metric(), Metric()
         self.peak_total = self.peak_max = 0.0
 
     def add(self, v: float, hi: float, lo: float, peak: float) -> None:
@@ -74,6 +113,14 @@ class Store:
         for name in ("peak_avg", "peak_max"):
             if name not in columns:
                 self._db.execute(f"ALTER TABLE voltage ADD COLUMN {name} REAL NOT NULL DEFAULT 0")
+        # Also upgrades existing databases. No synthetic backfill.
+        for metric in ("thd", "frequency"):
+            for suffix, definition in (("n", "INTEGER NOT NULL DEFAULT 0"),
+                                       ("total", "REAL NOT NULL DEFAULT 0"),
+                                       ("min", "REAL"), ("max", "REAL")):
+                name = f"{metric}_{suffix}"
+                if name not in columns:
+                    self._db.execute(f"ALTER TABLE voltage ADD COLUMN {name} {definition}")
         self._lock = threading.Lock()
         self.bucket_seconds = bucket_seconds
         self._open: dict[str, Bucket] = {}
@@ -81,7 +128,8 @@ class Store:
 
     # --- voltage -----------------------------------------------------
     def add_sample(
-        self, station: str, ts: float, v: float, hi: float, lo: float, peak: float = 0.0
+        self, station: str, ts: float, v: float, hi: float, lo: float, peak: float = 0.0,
+        *, signal: dict[str, float] | None = None,
     ) -> None:
         start = int(ts) - int(ts) % self.bucket_seconds
         bucket = self._open.get(station)
@@ -91,15 +139,43 @@ class Store:
         if bucket is None:
             bucket = self._open[station] = Bucket(start)
         bucket.add(v, hi, lo, peak)
+        if signal:
+            fields = {k.lower(): value for k, value in signal.items()}
+            bucket.thd.add(fields.get("thd"))
+            for key in ("frequency", "linefrequency", "frequencyhz"):
+                if key in fields:
+                    bucket.frequency.add(fields[key])
+                    break
 
     def _flush(self, station: str, b: Bucket) -> None:
         if not b.n:
             return
         with self._lock:
             self._db.execute(
-                "INSERT OR REPLACE INTO voltage VALUES (?,?,?,?,?,?,?,?,?,?)",
+                # Merge partial buckets across restarts and late arrivals.
+                """
+                INSERT INTO voltage (
+                    station, ts, n, v_avg, v_min, v_max, hi_max, lo_min, peak_avg, peak_max,
+                    thd_n, thd_total, thd_min, thd_max,
+                    frequency_n, frequency_total, frequency_min, frequency_max
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                ON CONFLICT(station,ts) DO UPDATE SET
+                    n=n+excluded.n,
+                    v_avg=(v_avg*n+excluded.v_avg*excluded.n)/(n+excluded.n),
+                    v_min=min(v_min,excluded.v_min), v_max=max(v_max,excluded.v_max),
+                    hi_max=max(hi_max,excluded.hi_max), lo_min=min(lo_min,excluded.lo_min),
+                    peak_avg=(peak_avg*n+excluded.peak_avg*excluded.n)/(n+excluded.n),
+                    peak_max=max(peak_max,excluded.peak_max),
+                    thd_n=thd_n+excluded.thd_n, thd_total=thd_total+excluded.thd_total,
+                    thd_min=coalesce(min(thd_min,excluded.thd_min),thd_min,excluded.thd_min),
+                    thd_max=coalesce(max(thd_max,excluded.thd_max),thd_max,excluded.thd_max),
+                    frequency_n=frequency_n+excluded.frequency_n,
+                    frequency_total=frequency_total+excluded.frequency_total,
+                    frequency_min=coalesce(min(frequency_min,excluded.frequency_min),frequency_min,excluded.frequency_min),
+                    frequency_max=coalesce(max(frequency_max,excluded.frequency_max),frequency_max,excluded.frequency_max)
+                """,
                 (station, b.ts, b.n, b.total / b.n, b.vmin, b.vmax, b.hi, b.lo,
-                 b.peak_total / b.n, b.peak_max),
+                 b.peak_total / b.n, b.peak_max, *b.thd.values(), *b.frequency.values()),
             )
 
     def flush_all(self) -> None:
@@ -129,11 +205,11 @@ class Store:
         step = -(-step // b) * b  # round up to a whole number of buckets
         with self._lock:
             rows = self._db.execute(
-                """
+                f"""
                 SELECT (ts / ?) * ? AS t,
                        SUM(v_avg * n) / SUM(n), MIN(v_min), MAX(v_max),
                        MAX(hi_max), MIN(lo_min), SUM(peak_avg * n) / SUM(n),
-                       MAX(peak_max), SUM(n)
+                       MAX(peak_max), SUM(n), {QUALITY_SQL}
                 FROM voltage WHERE station = ? AND ts >= ? AND ts <= ?
                 GROUP BY t ORDER BY t
                 """,
@@ -141,7 +217,7 @@ class Store:
             ).fetchall()
             stats = self._db.execute(
                 "SELECT SUM(v_avg*n)/SUM(n), MIN(v_min), MAX(v_max), MAX(hi_max),"
-                " MIN(lo_min), SUM(n), COUNT(*) FROM voltage WHERE station=? AND ts>=? AND ts<=?",
+                f" MIN(lo_min), SUM(n), COUNT(*), {QUALITY_SQL} FROM voltage WHERE station=? AND ts>=? AND ts<=?",
                 (station, since, until),
             ).fetchone()
         return {
@@ -151,13 +227,14 @@ class Store:
             "points": [
                 {"t": r[0], "avg": round(r[1], 2), "min": round(r[2], 2),
                  "max": round(r[3], 2), "hi": round(r[4], 2), "lo": round(r[5], 2),
-                 "peak": round(r[6], 2), "peak_hi": round(r[7], 2)}
+                 "peak": round(r[6], 2), "peak_hi": round(r[7], 2), **quality(r, 9)}
                 for r in rows
             ],
             "stats": None if not stats or stats[5] is None else {
                 "avg": round(stats[0], 2), "min": round(stats[1], 2),
                 "max": round(stats[2], 2), "peak_hi": round(stats[3], 2),
                 "trough_lo": round(stats[4], 2), "samples": stats[5],
+                **quality(stats, 7),
                 "coverage": round(min(1.0, stats[6] * self.bucket_seconds / span), 3),
             },
         }

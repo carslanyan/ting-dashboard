@@ -104,7 +104,8 @@ class Hub:
         cutoff = ts - RECENT_SECONDS
         while buf and buf[0]["t"] < cutoff:
             buf.popleft()
-        store.add_sample(station, ts, s.voltage, s.voltage_hi, s.voltage_lo, s.average_peaks_max)
+        store.add_sample(station, ts, s.voltage, s.voltage_hi, s.voltage_lo, s.average_peaks_max,
+                         signal=signal)
         self.publish("sample", point)
 
     def on_stream_status(self, station: str, state: str, reason: str | None) -> None:
@@ -228,7 +229,9 @@ async def demo_loop(app: web.Application) -> None:
             t = now - i * store.bucket_seconds
             base = 121 + 1.5 * math.sin(t / 7200) + random.gauss(0, 0.2)
             peak = float(random.choice([0, 1, 2, 3, 4, 4, 5]))
-            store.add_sample(serial, t, base, base + 0.6, base - 0.6, peak)
+            store.add_sample(serial, t, base, base + 0.6, base - 0.6, peak,
+                             signal={"Thd": round(random.gauss(2.8, 0.25), 2),
+                                     "Frequency": round(random.gauss(60, 0.012), 3)})
         store.flush_all()
     hub.on_stream_status(serial, "live", None)
     while True:
