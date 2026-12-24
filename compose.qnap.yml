@@ -4,6 +4,8 @@ services:
     build:
       context: .
       args:
+        TING_UID: "${TING_UID:?Set TING_UID}"
+        TING_GID: "${TING_GID:?Set TING_GID}"
         TING_VERSION: ${TING_VERSION:-dev}
     container_name: ting-dashboard
     restart: unless-stopped
