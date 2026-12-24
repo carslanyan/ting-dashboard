@@ -30,6 +30,15 @@ CREATE TABLE IF NOT EXISTS status_log (
     data TEXT NOT NULL,
     PRIMARY KEY (station, ts)
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS sample_gaps (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    station TEXT NOT NULL,
+    last_ts REAL NOT NULL,
+    first_ts REAL,
+    samples TEXT NOT NULL,
+    first_sample TEXT,
+    UNIQUE(station, last_ts)
+);
 CREATE TABLE IF NOT EXISTS notifications (
     id TEXT PRIMARY KEY,
     time TEXT,
@@ -288,10 +297,45 @@ class Store:
             ).fetchall()
         return [json.loads(r[0]) for r in rows]
 
+    def begin_gap(self, station, samples):
+        """Write once per interruption, even if the watchdog ticks repeatedly."""
+        with self._lock:
+            self._db.execute(
+                "INSERT OR IGNORE INTO sample_gaps(station,last_ts,samples) VALUES (?,?,?)",
+                (station, samples[-1]["t"], json.dumps(samples)),
+            )
+
+    def resume_gap(self, station, point):
+        with self._lock:
+            self._db.execute(
+                "UPDATE sample_gaps SET first_ts=?, first_sample=? "
+                "WHERE station=? AND first_ts IS NULL AND last_ts < ?",
+                (point["t"], json.dumps(point), station, point["t"]),
+            )
+
+    def gaps(self, station, event_id=None):
+        sql = ("SELECT id,last_ts,first_ts,samples,first_sample FROM sample_gaps "
+               "WHERE station=? ")
+        with self._lock:
+            if event_id is None:
+                rows = self._db.execute(sql + "ORDER BY last_ts DESC LIMIT 20", (station,)).fetchall()
+            else:
+                rows = self._db.execute(sql + "AND id=?", (station, event_id)).fetchall()
+        result = []
+        for ident, last, first, raw, resumed in rows:
+            samples = json.loads(raw)
+            item = dict(id=ident, last=samples[-1], first=json.loads(resumed) if resumed else None,
+                        interval_s=round(first - last, 3) if first is not None else None)
+            if event_id is not None:
+                item["before"] = samples
+            result.append(item)
+        return result
+
     # --- maintenance -------------------------------------------------
     def prune(self, retention_days: int) -> int:
         cutoff = int(time.time()) - retention_days * 86400
         with self._lock:
+            self._db.execute("DELETE FROM sample_gaps WHERE last_ts < ?", (cutoff,))
             cur = self._db.execute("DELETE FROM voltage WHERE ts < ?", (cutoff,))
         return cur.rowcount
 

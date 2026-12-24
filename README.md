@@ -202,3 +202,22 @@ Protocol and authorization flow adapted from
 ## License
 
 MIT — see [LICENSE](LICENSE).
+
+## Telemetry gap recorder
+
+The running server keeps recent readings per sensor. On five seconds of stream
+silence or a jump of at least five seconds between sensor timestamps, it saves
+up to 60 seconds of available pre-gap samples in SQLite. The first newer sample
+closes the record, even after a restart if the pending event was saved. Each
+sample includes the sensor timestamp (Unix seconds), voltage and any THD and
+frequency fields supplied in `m`. Closing the phone app does not stop this server.
+
+The Telemetry gaps card refreshes every minute. Download a JSON record there
+or use `GET /api/gaps/{id}?station=SERIAL`. The events API returns the latest
+20 summaries per station. Retention follows the voltage history policy.
+
+The interval measures sensor timestamps. Buffered samples can be closer together
+than the actual interruption in delivery. A gap may reflect loss of connectivity,
+sensor power or a stalled collector. Compare it with independent alerts before
+attributing it to an outage. This recorder cannot infer an engine start or ATS
+transfer time, reconstruct earlier outages, or capture new events while stopped.

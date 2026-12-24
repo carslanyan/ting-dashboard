@@ -41,6 +41,9 @@ RECENT_SECONDS = 300
 RANGES = {"1h": 3600, "6h": 21600, "24h": 86400, "7d": 604800, "30d": 2592000}
 
 
+GAP_SECONDS = 5
+
+
 class Hub:
     """All runtime state plus fan-out to connected browsers."""
 
@@ -56,6 +59,8 @@ class Hub:
         self.latest: dict[str, dict[str, Any]] = {}
         self.signal: dict[str, dict[str, float]] = {}
         self.recent: dict[str, deque] = {}
+        self.arrival: dict[str, float] = {}
+        self.waiting: set[str] = set()
         self.subscribers: set[asyncio.Queue] = set()
 
     def snapshot(self) -> dict[str, Any]:
@@ -81,6 +86,20 @@ class Hub:
                     q.get_nowait()  # drop oldest for slow clients
             q.put_nowait(payload)
 
+    def capture_gap(self, station, store):
+        if station in self.waiting:
+            return
+        buf = self.recent[station]
+        cutoff = buf[-1]["t"] - 60
+        store.begin_gap(station, [p for p in buf if cutoff <= p["t"] <= buf[-1]["t"]])
+        self.waiting.add(station)
+
+    def check_silence(self, store):
+        now = time.monotonic()
+        for station, arrived in self.arrival.items():
+            if now - arrived >= GAP_SECONDS:
+                self.capture_gap(station, store)
+
     def on_sample(self, station: str, s: VoltageData, store: Store) -> None:
         ts = s.timestamp.timestamp()
         point = {
@@ -91,7 +110,7 @@ class Hub:
             "lo": round(s.voltage_lo, 2),
             "peak": round(s.average_peaks_max, 2),
         }
-        self.latest[station] = point
+        previous = self.latest.get(station)
         # Everything the frame carried beyond voltage: THD, line frequency,
         # peak counts — whatever Ting names them. The UI labels what it knows
         # and shows the rest under their raw names.
@@ -99,6 +118,18 @@ class Hub:
         self.signal[station] = signal
         if signal:
             point["m"] = {k: round(v, 4) for k, v in signal.items()}
+        # Sensor times measure sample spacing. Arrival silence can also mean
+        # a network stall followed by buffered, closely spaced samples.
+        now = time.monotonic()
+        if previous and (point["t"] - previous["t"] >= GAP_SECONDS
+                         or now - self.arrival[station] >= GAP_SECONDS):
+            self.capture_gap(station, store)
+        if previous is None or station in self.waiting:
+            if previous is None or point["t"] > previous["t"]:
+                store.resume_gap(station, point)
+                self.waiting.discard(station)
+        self.latest[station] = point
+        self.arrival[station] = now
         buf = self.recent.setdefault(station, deque(maxlen=RECENT_SECONDS * 6))
         buf.append(point)
         cutoff = ts - RECENT_SECONDS
@@ -188,6 +219,12 @@ async def poll_loop(app: web.Application) -> None:
             _LOGGER.info("Pruned %d voltage buckets older than %d days", pruned, const.RETENTION_DAYS)
         hub.publish("state", hub.snapshot())
         await asyncio.sleep(const.POLL_INTERVAL)
+
+
+async def gap_loop(app):
+    while True:
+        await asyncio.sleep(1)
+        app["hub"].check_silence(app["store"])
 
 
 async def flush_loop(app: web.Application) -> None:
@@ -373,6 +410,10 @@ async def api_unlink(request: web.Request) -> web.Response:
     request.app["streams"].clear()
     request.app["authz"].setup_token = request.app["authz"]._init_setup_token()
     hub.auth_state, hub.auth_message = "signed_out", "Account unlinked"
+    hub.arrival.clear()
+    hub.waiting.clear()
+    hub.recent.clear()
+    hub.signal.clear()
     hub.devices, hub.latest, hub.stream_status = [], {}, {}
     hub.publish("state", hub.snapshot())
     return web.json_response({"ok": True})
@@ -476,10 +517,23 @@ async def api_recent(request: web.Request) -> web.Response:
     return web.json_response(points)
 
 
+async def api_gap(request: web.Request) -> web.Response:
+    station = _station(request)
+    ident = int(request.match_info["ident"])
+    records = await asyncio.to_thread(request.app["store"].gaps, station, ident)
+    if not records:
+        raise web.HTTPNotFound()
+    return web.json_response(records[0], headers={
+        "Content-Disposition": f'attachment; filename="ting-gap-{ident}.json"',
+        "Cache-Control": "no-store",
+    })
+
+
 async def api_events(request: web.Request) -> web.Response:
     store: Store = request.app["store"]
     station = request.query.get("station")
     return web.json_response({
+        "gaps": await asyncio.to_thread(store.gaps, station) if station else [],
         "notifications": await asyncio.to_thread(store.notifications, 100),
         "status_changes": await asyncio.to_thread(store.status_changes, station, 50)
         if station else [],
@@ -571,7 +625,7 @@ async def on_startup(app: web.Application) -> None:
     app["session"] = aiohttp.ClientSession()
     app["store"] = Store(const.DATA_DIR, const.BUCKET_SECONDS)
     app["streams"] = {}
-    app["tasks"] = [asyncio.create_task(flush_loop(app))]
+    app["tasks"] = [asyncio.create_task(flush_loop(app)), asyncio.create_task(gap_loop(app))]
     hub: Hub = app["hub"]
     if hub.demo:
         app["tasks"].append(asyncio.create_task(demo_loop(app)))
@@ -638,6 +692,7 @@ def make_app(demo: bool | None = None) -> web.Application:
     app.router.add_get("/api/history", api_history)
     app.router.add_get("/api/recent", api_recent)
     app.router.add_get("/api/events", api_events)
+    app.router.add_get("/api/gaps/{ident:[0-9]{1,18}}", api_gap)
     app.router.add_get("/api/live", api_live)
     app.router.add_static("/static", STATIC_DIR, show_index=False)
     app.on_startup.append(on_startup)

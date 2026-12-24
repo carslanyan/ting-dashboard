@@ -998,7 +998,20 @@
   });
 
   // ---------------------------------------------------------------- events
+  function gapReading(point) {
+    const signals = Object.entries(point.m || {});
+    const values = [new Date(point.t * 1000).toLocaleString(), fmtV(point.v) + " V"];
+    for (const [key, value] of signals) {
+      const label = SIG_LABELS[key.toLowerCase()];
+      if (label && ["%", "Hz"].includes(label[1])) {
+        values.push(label[0] + " " + value.toFixed(label[2]) + " " + label[1]);
+      }
+    }
+    return values.join(" · ");
+  }
+
   async function loadEvents() {
+    const station = st.station;
     let data;
     try {
       data = await getJSON(`/api/events${st.station ? `?station=${encodeURIComponent(st.station)}` : ""}`);
@@ -1006,6 +1019,19 @@
       return;
     }
     const empty = (msg) => [el("li", "empty-row", msg)];
+    if (station !== st.station) return;
+    const gaps = data.gaps || [];
+    $("gaps-list").replaceChildren(...(gaps.length ? gaps.map(g => {
+      const li = el("li");
+      const link = el("a", "meta", "Download readings (JSON)");
+      link.href = "/api/gaps/" + g.id + "?station=" + encodeURIComponent(station);
+      li.append(el("span", "badge " + (g.first ? "info" : "warn")),
+        el("span", "title", g.first ? g.interval_s + " s between samples" : "Awaiting next sample"),
+        el("span", "meta", "Last · " + gapReading(g.last)));
+      if (g.first) li.append(el("span", "meta", "Next · " + gapReading(g.first)));
+      li.append(link);
+      return li;
+    }) : empty("No recorded gaps of five seconds or more.")));
     const notes = data.notifications.filter((n) => !n.serial || n.serial === st.station);
     $("events-list").replaceChildren(...(notes.length ? notes.map((n) => {
       const li = el("li");
