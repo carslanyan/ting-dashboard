@@ -175,12 +175,12 @@ async def test_stream_against_fake_hub(monkeypatch, aiohttp_server):
         msg = await ws.receive()
         assert json.loads(msg.data.rstrip("\x1e")) == {"protocol": "messagepack", "version": 1}
         await ws.send_str("{}\x1e")
-        for _ in range(2):
+        for _ in range(5):
             m = await ws.receive()
             for hm in protocol.decode_hub_messages(m.data):
                 if hm[0] == 1:
                     seen["invocations"].append((hm[3], hm[4]))
-        await ws.send_bytes(protocol.frame_messagepack([3, {}, "2", 3, None]))
+                await ws.send_bytes(protocol.frame_messagepack([3, {}, hm[2], 3, None]))
         for v in (120.5, 121.0, 119.5):
             await ws.send_bytes(_voltage_frame(v))
             await asyncio.sleep(0.01)
@@ -206,9 +206,12 @@ async def test_stream_against_fake_hub(monkeypatch, aiohttp_server):
 
     assert [s[1] for s in samples] == [120.5, 121.0, 119.5]
     assert "live" in states
-    assert [i[0] for i in seen["invocations"]] == ["UnInitializeStreaming", "InitializeStreaming"]
-    assert seen["invocations"][1][1][0] == {"StationId": "ABC", "DataElement": "ComboBinaryData"}
-    assert seen["invocations"][1][1][1:] == ["key", "42"]
+    assert [i[0] for i in seen["invocations"]] == ["InitializeStreaming"] * 5
+    assert [i[1][0]["DataElement"] for i in seen["invocations"]] == [
+        "ComboBinaryData", "frequency", "thdMin", "thdAvg", "thdMax"
+    ]
+    assert seen["invocations"][0][1][0] == {"StationId": "ABC", "DataElement": "ComboBinaryData"}
+    assert seen["invocations"][0][1][1:] == ["key", "42"]
     assert seen["headers"]["x-wl-api-key"] == "key"
 
 
@@ -219,8 +222,7 @@ async def test_stream_rejection(monkeypatch, aiohttp_server):
         await ws.receive()
         await ws.send_str("{}\x1e")
         await ws.receive()
-        await ws.receive()
-        await ws.send_bytes(protocol.frame_messagepack([3, {}, "2", 1, "Unauthorized"]))
+        await ws.send_bytes(protocol.frame_messagepack([3, {}, "1", 1, "Unauthorized"]))
         await asyncio.sleep(1)
         return ws
 

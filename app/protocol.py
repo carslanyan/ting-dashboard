@@ -37,12 +37,7 @@ live service and cross-checked against the official app's bundle:
   way it is a SUCCESS acknowledgement: voltage arrives afterwards as
   separate server-to-client invocations. Only ``ResultKind 1`` carries an
   error. See :func:`completion_message` / :func:`completion_error`.
-- The hub holds one subscription per station and does not release it
-  implicitly when a connection drops. A leaked registration makes every
-  later subscribe for that station return the same void acknowledgement
-  and deliver nothing. Clients must call ``UnInitializeStreaming`` before
-  subscribing and on teardown; the official app always pairs them
-  (``invokeStreamingMethod`` / ``unInvokeStreamingMethod``).
+- A release can affect other clients. See stream.py for subscription handling.
 
 Spec: https://github.com/dotnet/aspnetcore/blob/main/src/SignalR/docs/specs/HubProtocol.md
 """

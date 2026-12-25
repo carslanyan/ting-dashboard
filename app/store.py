@@ -150,7 +150,14 @@ class Store:
         bucket.add(v, hi, lo, peak)
         if signal:
             fields = {k.lower(): value for k, value in signal.items()}
-            bucket.thd.add(fields.get("thd"))
+            avg = fields.get("thd")
+            if type(avg) in (int, float) and math.isfinite(avg):
+                bucket.thd.add(avg)
+                # The reported interval bounds are not additional observations.
+                for key, fn, attr in (("thdmin", min, "low"), ("thdmax", max, "high")):
+                    bound = fields.get(key)
+                    if type(bound) in (float, int) and math.isfinite(bound):
+                        setattr(bucket.thd, attr, fn(getattr(bucket.thd, attr), bound))
             for key in ("frequency", "linefrequency", "frequencyhz"):
                 if key in fields:
                     bucket.frequency.add(fields[key])

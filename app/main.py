@@ -58,6 +58,7 @@ class Hub:
         self.stream_status: dict[str, dict[str, Any]] = {}
         self.latest: dict[str, dict[str, Any]] = {}
         self.signal: dict[str, dict[str, float]] = {}
+        self.last_thd: dict[str, tuple[float, float]] = {}
         self.recent: dict[str, deque] = {}
         self.arrival: dict[str, float] = {}
         self.waiting: set[str] = set()
@@ -115,7 +116,18 @@ class Hub:
         # peak counts — whatever Ting names them. The UI labels what it knows
         # and shows the rest under their raw names.
         signal = dict(s.extras)
-        self.signal[station] = signal
+        # Hold sparse THD for the live tile only. Do not inflate history,
+        # gap captures or the observed sample count with repeated values.
+        display = dict(signal)
+        for key in ("ThdMin", "ThdMax"):
+            display.pop(key, None)
+        if "Thd" in signal:
+            self.last_thd[station] = (ts, signal["Thd"])
+        elif station in self.last_thd:
+            observed, value = self.last_thd[station]
+            if 0 <= ts - observed < 60:
+                display["Thd"] = value
+        self.signal[station] = display
         if signal:
             point["m"] = {k: round(v, 4) for k, v in signal.items()}
         # Sensor times measure sample spacing. Arrival silence can also mean
@@ -137,7 +149,7 @@ class Hub:
             buf.popleft()
         store.add_sample(station, ts, s.voltage, s.voltage_hi, s.voltage_lo, s.average_peaks_max,
                          signal=signal)
-        self.publish("sample", point)
+        self.publish("sample", {**point, "m": display})
 
     def on_stream_status(self, station: str, state: str, reason: str | None) -> None:
         self.stream_status[station] = {"state": state, "reason": reason, "since": time.time()}
