@@ -11,13 +11,17 @@ import asyncio
 import contextlib
 import json
 import logging
+import re
+from collections import Counter
+from pathlib import Path
 import time
 from collections.abc import Awaitable, Callable
 
 import aiohttp
+import msgpack
 
 from . import protocol
-from .const import SIGNALR_URL
+from .const import DATA_DIR, SIGNALR_URL
 from .protocol import SignalRProtocolError, VoltageData
 
 _LOGGER = logging.getLogger(__name__)
@@ -30,6 +34,86 @@ MIN_DELAY, MAX_DELAY, REJECTED_DELAY = 5, 300, 1800
 OnSample = Callable[[str, VoltageData], None]
 OnStatus = Callable[[str, str, str | None], None]
 Creds = Callable[[], Awaitable[tuple[str, int]]]
+
+
+class StreamDiagnostics:
+    """Touch DATA_DIR/stream.trace to inspect ten minutes of incoming schemas."""
+
+    def __init__(self):
+        self.marker = Path(DATA_DIR) / "stream.trace"
+        self.check_at = self.report_at = self.until = 0.0
+        self.counts = Counter()
+
+    def observe(self, message):
+        now = time.monotonic()
+        if now >= self.check_at:
+            self.check_at = now + 3
+            try:
+                remaining = self.marker.stat().st_mtime + 600 - time.time()
+            except OSError:
+                remaining = 0
+            self.until = now + max(0, min(600, remaining))
+        if now >= self.until:
+            if self.counts:
+                self.report()
+                self.counts.clear()
+            return
+        kind = message[0]
+        label = str(kind) if type(kind) is int and 1 <= kind <= 9 else "other"
+        fields = set()
+        if kind in (1, 4) and len(message) >= 5:
+            label += ":" + self.name(message[3])
+            self.walk(message[4], fields, "", 0, [128])
+        elif kind == 2 and len(message) >= 4:
+            self.walk(message[3], fields, "", 0, [128])
+        key = label + " " + ",".join(sorted(fields))[:600]
+        if key not in self.counts and len(self.counts) >= 32:
+            key = "additional schemas"
+        self.counts[key] += 1
+        if self.counts[key] == 1:
+            _LOGGER.info("TING_DIAG schema %s", key)
+        if now >= self.report_at:
+            self.report()
+            self.report_at = now + 60
+
+    def report(self):
+        for key, count in self.counts.items():
+            _LOGGER.info("TING_DIAG count=%d %s", count, key)
+
+    @staticmethod
+    def name(key):
+        # Keep protocol-like identifiers only. Never print values or headers.
+        if isinstance(key, str) and re.fullmatch(r"[a-zA-Z][a-zA-Z_0-9]{0,47}", key):
+            if not re.search(r"token|password|secret|serial|apikey|user|station|email|auth", key, re.I):
+                return key
+        return "?"
+
+    def walk(self, value, fields, path, depth, budget):
+        if depth > 7 or budget[0] <= 0:
+            return
+        budget[0] -= 1
+        if isinstance(value, bytes) and len(value) <= 65536:
+            try:
+                nested = msgpack.unpackb(value, raw=False, strict_map_key=False, timestamp=3)
+            except (ValueError, msgpack.UnpackException, OverflowError):
+                return
+            self.walk(nested, fields, path, depth + 1, budget)
+        elif isinstance(value, dict):
+            for key, item in value.items():
+                if budget[0] <= 0:
+                    break
+                name = self.name(key)
+                child = path + name
+                fields.add(child + ":" + type(item).__name__)
+                if name != "?":
+                    self.walk(item, fields, child + ".", depth + 1, budget)
+                else:
+                    budget[0] -= 1
+        elif isinstance(value, (list, tuple)):
+            for item in value[:32]:
+                if budget[0] <= 0:
+                    break
+                self.walk(item, fields, path, depth + 1, budget)
 
 
 class StreamRejected(Exception):
@@ -54,6 +138,7 @@ class VoltageStream:
         self._on_status = on_status
         self._msg_id = 0
         self._logged_fields = False
+        self._diagnostics = StreamDiagnostics()
         self._task: asyncio.Task | None = None
 
     def start(self) -> None:
@@ -158,6 +243,9 @@ class VoltageStream:
         return got_data
 
     def _handle(self, message: list) -> bool:
+        # Diagnostics must never interrupt collection.
+        with contextlib.suppress(Exception):
+            self._diagnostics.observe(message)
         sample = protocol.decode_voltage_update(message)
         if sample is not None:
             if not self._logged_fields:
